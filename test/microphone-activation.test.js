@@ -239,3 +239,79 @@ test("deferred interruption updates epoch inside the current utterance without a
   assert.equal(h.messages.find(item => item.type === "voice_audio_chunk").playback_epoch, 1);
   assert.equal(h.messages.some(item => item.type === "microphone_error"), false);
 });
+
+
+const mute = (overrides = {}) => ({ type: "microphone_stop", payload: { input_id: "input-one", stream_index: 0, reason: "muted", speech_seq: 0, samples_sent: 0, playback_epoch: 0, ...overrides } });
+const resume = (overrides = {}) => ({ type: "microphone_resume", payload: { input_id: "input-one", stream_index: 1, playback_epoch: 0, ...overrides } });
+const submitMute = (overrides = {}) => ({ type: "microphone_mute_submit", payload: { input_id: "input-one", stream_index: 0, interrupt: true, playback_epoch: 1, ...overrides } });
+
+test("mute with no new question keeps greeting/session alive, and unmute starts a fresh stream without another session", async t => {
+  const h = await connect(t); h.send(activation());
+  await h.until(items => items.some(item => item.type === "microphone_ready"));
+  h.send(mute());
+  await h.until(items => items.some(item => item.type === "microphone_muted"));
+  assert.equal(h.messages.find(item => item.type === "microphone_muted").has_question, false);
+  await h.until(items => items.some(item => item.type === "voice_audio_chunk"));
+  assert.equal(h.messages.some(item => item.type === "session_end" || item.type === "voice_interrupt"), false);
+  h.send(resume());
+  await h.until(items => items.some(item => item.type === "microphone_ready" && item.stream_index === 1));
+  h.socket.send(Buffer.alloc(1024));
+  const start = boundary("microphone_speech_started", 1, 512); start.payload.stream_index = 1;
+  const end = boundary("microphone_speech_ended", 1, 512); end.payload.stream_index = 1;
+  h.send(start); h.send(end);
+  await h.until(items => items.filter(item => item.type === "voice_audio_chunk").length === 2);
+  assert.equal(h.messages.filter(item => item.type === "session_start").length, 1);
+  assert.equal(h.messages.some(item => item.type === "microphone_error"), false);
+});
+
+test("mute snapshots mock accepted input without VAD end; frontend submission cancels exactly once in the same session", async t => {
+  const h = await connect(t); h.send(activation());
+  await h.until(items => items.some(item => item.type === "microphone_ready"));
+  h.socket.send(Buffer.alloc(1024)); h.send(boundary("microphone_speech_started", 1, 512));
+  const request = mute({ speech_seq: 1, samples_sent: 512 });
+  h.send(request);
+  await h.until(items => items.some(item => item.type === "microphone_muted"));
+  assert.equal(h.messages.find(item => item.type === "microphone_muted").has_question, true);
+  h.send(request); // Idempotent retry cannot generate a reply.
+  await h.until(items => items.filter(item => item.type === "microphone_muted").length === 2);
+  h.send(submitMute()); h.send(submitMute());
+  await h.until(items => items.some(item => item.type === "voice_audio_chunk"));
+  const audio = h.messages.filter(item => item.type === "voice_audio_chunk");
+  assert.equal(audio.length, 1); assert.equal(audio[0].playback_epoch, 1);
+  h.send(resume({ playback_epoch: 1 }));
+  await h.until(items => items.some(item => item.type === "microphone_ready" && item.stream_index === 1));
+  assert.equal(h.messages.filter(item => item.type === "session_start").length, 1);
+  assert.equal(h.messages.some(item => item.type === "microphone_error" || item.type === "voice_interrupt"), false);
+});
+
+test("mute rejects PCM until unmute and validates old/new streams and counters", async t => {
+  const h = await connect(t); h.send(activation());
+  await h.until(items => items.some(item => item.type === "microphone_ready"));
+  h.send(mute({ samples_sent: 512 }));
+  await h.until(items => items.some(item => item.error_code === "invalid_mute"));
+  h.send(mute());
+  await h.until(items => items.some(item => item.type === "microphone_muted"));
+  h.socket.send(Buffer.alloc(1024));
+  await h.until(items => items.some(item => item.error_code === "input_not_ready"));
+  h.send(resume({ stream_index: 2 }));
+  await h.until(items => items.some(item => item.error_code === "invalid_resume"));
+  h.send(resume());
+  await h.until(items => items.some(item => item.type === "microphone_ready" && item.stream_index === 1));
+  h.send(boundary("microphone_speech_started", 1, 0));
+  await h.until(items => items.filter(item => item.error_code === "input_not_ready").length === 2);
+});
+
+test("mute carries a cancellation whose VAD marker was still unsent; discarded markers cannot revive the old greeting", async t => {
+  const h = await connect(t); h.send(activation());
+  await h.until(items => items.some(item => item.type === "microphone_ready"));
+  h.send(mute({ playback_epoch: 1 }));
+  await h.until(items => items.some(item => item.type === "microphone_muted"));
+  assert.equal(h.messages.find(item => item.type === "microphone_muted").playback_epoch, 1);
+  h.send(resume({ playback_epoch: 1 }));
+  await h.until(items => items.some(item => item.type === "microphone_ready" && item.stream_index === 1));
+  const start = boundary("microphone_speech_started", 1, 0); start.payload.stream_index = 1; start.payload.playback_epoch = 1;
+  const end = boundary("microphone_speech_ended", 1, 0); end.payload.stream_index = 1;
+  h.send(start); h.send(end);
+  await h.until(items => items.some(item => item.type === "voice_audio_chunk"));
+  assert.deepEqual(h.messages.filter(item => item.type === "voice_audio_chunk").map(item => item.playback_epoch), [1]);
+});
