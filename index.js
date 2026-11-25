@@ -20,7 +20,8 @@ const WEBSOCKET_PATH = "/ws/frontend/v1";
 const SCENARIO_START_DELAY_MS = 1_000;
 const SESSION_RESTART_DELAY_MS = 250;
 const MOCK_LISTENING_DELAY_MS = 700;
-const MOCK_THINKING_DELAY_MS = 900;
+const MOCK_THINKING_DELAY_MS = Number(process.env.MOCK_REPLY_DELAY_MS) || 900;
+const MOCK_REPLY_DURATION_MS = Number(process.env.MOCK_REPLY_DURATION_MS) || 400;
 const IMMEDIATE_INTENTS = new Set(["start_session", "restart_session", "complete_measurement", "reset_measurement", "show_idle_warning", "end_session"]);
 
 let sessionCounter = 0;
@@ -36,11 +37,11 @@ const sendJson = (socket, message) => {
   if (socket.readyState !== WebSocket.OPEN) return false;
 
   const client = clients.get(socket);
-  if (client?.microphoneInput && ["session_start", "session_end", "voice_state_changed"].includes(message.type)) {
+  if (client?.microphoneInput && ["session_start", "session_end", "voice_state_changed", "voice_audio_chunk", "avatar_change", "voice_barge_guard"].includes(message.type)) {
     message = {
       ...message,
-      input_id: client.microphoneInput.input_id,
-      ...(message.type === "voice_state_changed" ? { playback_epoch: 0 } : {}),
+      input_id: message.input_id ?? client.microphoneInput.input_id,
+      ...(!["session_start", "session_end"].includes(message.type) ? { playback_epoch: message.playback_epoch ?? client.microphoneInput.playbackEpoch ?? 0 } : {}),
     };
   }
   socket.send(JSON.stringify(message));
@@ -49,7 +50,7 @@ const sendJson = (socket, message) => {
     client.frontendSessionActive = false;
     client.microphoneInput = null;
   }
-  console.log("➡️ ", message);
+  console.log("➡️ ", message.type === "voice_audio_chunk" ? { type: message.type, input_id: message.input_id, playback_epoch: message.playback_epoch, turn_id: message.turn_id, bytes: Buffer.byteLength(message.data, "base64"), end: message.end } : message);
 
   return true;
 };
@@ -215,6 +216,22 @@ const handleMockUserIntent = (socket, client, payload) => {
   }, MOCK_LISTENING_DELAY_MS);
 };
 
+// A short silent PCM reply exercises the real playback/eos path; this is not TTS.
+const scheduleMicrophoneReply = (socket, client) => {
+  const input = client.microphoneInput;
+  if (!input) return;
+  const epoch = input.playbackEpoch;
+  const inputId = input.input_id;
+  const version = client.restartVersion;
+  schedule(client, () => {
+    if (client.microphoneInput !== input || !client.frontendSessionActive || input.playbackEpoch !== epoch || client.restartVersion !== version) return;
+    sendJson(socket, { status: "ok", type: "voice_audio_chunk", input_id: inputId, playback_epoch: epoch,
+      turn_id: `${inputId}-reply-${++input.replySeq}`, sentence_index: 1, chunk_index: 1,
+      data: Buffer.alloc(Math.round(24000 * 2 * MOCK_REPLY_DURATION_MS / 1000)).toString("base64"), end: true });
+    sendVoiceState(socket, "waiting");
+  }, MOCK_THINKING_DELAY_MS);
+};
+
 // Activation is an intent from frontend, not a frontend-owned session_start.
 const handleMicrophoneActivation = (socket, client, payload) => {
   const rejection = validateMicrophoneActivation(payload);
@@ -251,13 +268,13 @@ const handleMicrophoneActivation = (socket, client, payload) => {
   client.sessionId = createSessionId();
   client.scenario = createScenarioState(client.sessionId);
   client.snapshotRevision = 0;
-  client.microphoneInput = { input_id: payload.input_id, wake_text: payload.wake_text, samplesReceived: 0, speechSeq: 0, speechOpen: false };
+  client.microphoneInput = { input_id: payload.input_id, wake_text: payload.wake_text, samplesReceived: 0, speechSeq: 0, speechOpen: false, playbackEpoch: 0, replySeq: 0, bargeGuard: false };
   client.usedMicrophoneInputs.add(payload.input_id);
   sendJson(socket, { status: "ok", type: "session_start" });
   // Simulated ASR readiness. No ASR or TTS provider runs in this local stub.
   sendJson(socket, microphoneReady(client.microphoneInput));
   sendVoiceState(socket, "thinking");
-  schedule(client, () => sendVoiceState(socket, "waiting"), MOCK_THINKING_DELAY_MS);
+  scheduleMicrophoneReply(socket, client);
 };
 
 const openApiDocument = createOpenApiDocument({
@@ -365,13 +382,22 @@ webSocketServer.on("connection", (socket) => {
       handleMicrophoneActivation(socket, client, message.payload);
       return;
     }
-    if (["microphone_speech_started", "microphone_speech_ended"].includes(message?.type)) {
+    if (["microphone_speech_started", "microphone_speech_ended", "microphone_interrupt"].includes(message?.type)) {
       const input = client.microphoneInput;
       const rejection = !client.frontendSessionActive ? "input_not_ready" : validateMicrophoneBoundary(input, message.type, message.payload);
       if (rejection) {
         sendJson(socket, microphoneError(message.payload?.input_id, rejection));
         return;
       }
+      const interrupt = message.type === "microphone_interrupt" || message.payload.interrupt === true;
+      if (interrupt) {
+        // The cancelled task keeps its original epoch; never retag an old callback.
+        input.playbackEpoch = message.payload.playback_epoch;
+        clearTimers(client);
+        client.pendingTurn = false;
+        console.info("🛑 Отменены генерация/TTS прежней epoch (mock)", { input_id: input.input_id, playback_epoch: input.playbackEpoch });
+      }
+      if (message.type === "microphone_interrupt") return;
       input.speechOpen = message.type === "microphone_speech_started";
       input.speechSeq = message.payload.speech_seq;
       console.info(input.speechOpen ? "🎤 Начало речи принято" : "🎤 Конец речи принят; ASR в стабе нет", { ...message.payload });
@@ -379,7 +405,7 @@ webSocketServer.on("connection", (socket) => {
         // Simulate processing only after the ordered PCM tail and VAD end.
         clearTimers(client);
         sendVoiceState(socket, "thinking");
-        schedule(client, () => sendVoiceState(socket, "waiting"), MOCK_THINKING_DELAY_MS);
+        scheduleMicrophoneReply(socket, client);
       }
       return;
     }

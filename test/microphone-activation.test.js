@@ -86,7 +86,7 @@ test("wake starts a backend session before readiness/greeting and does not navig
   h.send(activation());
   await h.until(items => items.some(item => item.type === "microphone_ready") && items.at(-1).state === "waiting");
   assert.deepEqual(h.messages.map(item => item.type), [
-    "voice_state_changed", "session_start", "microphone_ready", "voice_state_changed", "voice_state_changed",
+    "voice_state_changed", "session_start", "microphone_ready", "voice_state_changed", "voice_audio_chunk", "voice_state_changed",
   ]);
   assert.equal(h.messages[1].input_id, "input-one");
   assert.deepEqual(h.messages[2], {
@@ -191,7 +191,7 @@ test("stale input, incorrect counters and invalid VAD ordering cannot finalize a
   h.send(boundary("microphone_speech_started", 1, 512));
   await h.until(items => items.some(item => item.error_code === "samples_mismatch"));
   h.send({ ...boundary("microphone_speech_started", 1, 0), payload: { ...boundary("microphone_speech_started", 1, 0).payload, interrupt: true } });
-  await h.until(items => items.some(item => item.error_code === "unsupported_interrupt"));
+  await h.until(items => items.some(item => item.error_code === "invalid_playback_epoch"));
 });
 
 test("microphone_stop closes ASR input and session and rejects old PCM before a fresh activation", async t => {
@@ -211,4 +211,31 @@ test("microphone_stop closes ASR input and session and rejects old PCM before a 
   h.send(boundary("microphone_speech_ended", 1, 0, "fresh-input"));
   await h.until(items => items.some(item => item.state === "thinking" && item.input_id === "fresh-input"));
   assert.equal(h.messages.some(item => item.error_code === "samples_mismatch"), false);
+});
+
+test("interrupt during thinking cancels the old callback before any turn ID and keeps the session/input", async t => {
+  const h = await connect(t);
+  h.send(activation());
+  await h.until(items => items.some(item => item.type === "microphone_ready"));
+  h.send({ ...boundary("microphone_speech_started", 1, 0), payload: { ...boundary("microphone_speech_started", 1, 0).payload, interrupt: true, playback_epoch: 1 } });
+  h.send(boundary("microphone_speech_ended", 1, 0));
+  await h.until(items => items.some(item => item.type === "voice_audio_chunk"));
+  const audio = h.messages.filter(item => item.type === "voice_audio_chunk");
+  assert.equal(audio.length, 1);
+  assert.equal(audio[0].playback_epoch, 1);
+  assert.equal(audio[0].input_id, "input-one");
+  assert.equal(h.messages.filter(item => item.type === "session_start").length, 1);
+  assert.equal(h.messages.some(item => item.type === "voice_interrupt"), false);
+});
+
+test("deferred interruption updates epoch inside the current utterance without a second speech_started", async t => {
+  const h = await connect(t);
+  h.send(activation());
+  await h.until(items => items.some(item => item.type === "microphone_ready"));
+  h.send(boundary("microphone_speech_started", 1, 0));
+  h.send({ type: "microphone_interrupt", payload: { input_id: "input-one", stream_index: 0, speech_seq: 1, samples_sent: 0, playback_epoch: 1 } });
+  h.send(boundary("microphone_speech_ended", 1, 0));
+  await h.until(items => items.some(item => item.type === "voice_audio_chunk"));
+  assert.equal(h.messages.find(item => item.type === "voice_audio_chunk").playback_epoch, 1);
+  assert.equal(h.messages.some(item => item.type === "microphone_error"), false);
 });
