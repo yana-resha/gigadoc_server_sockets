@@ -12,6 +12,7 @@ const {
 const { createOpenApiDocument } = require("./lib/openapi");
 const { createScenarioState, transitionScenario } = require("./lib/state-machine");
 const { transitionUnrestrictedScenario } = require("./lib/unrestricted-scenario");
+const { validateMicrophoneActivation, microphoneReady, microphoneError } = require("./lib/microphone");
 
 const PORT = Number(process.env.PORT) || 8081;
 const HOST = "127.0.0.1";
@@ -34,10 +35,20 @@ const createSessionId = () => {
 const sendJson = (socket, message) => {
   if (socket.readyState !== WebSocket.OPEN) return false;
 
-  socket.send(JSON.stringify(message));
   const client = clients.get(socket);
+  if (client?.microphoneInput && ["session_start", "session_end", "voice_state_changed"].includes(message.type)) {
+    message = {
+      ...message,
+      input_id: client.microphoneInput.input_id,
+      ...(message.type === "voice_state_changed" ? { playback_epoch: 0 } : {}),
+    };
+  }
+  socket.send(JSON.stringify(message));
   if (client && message.type === "session_start") client.frontendSessionActive = true;
-  if (client && message.type === "session_end") client.frontendSessionActive = false;
+  if (client && message.type === "session_end") {
+    client.frontendSessionActive = false;
+    client.microphoneInput = null;
+  }
   console.log("➡️ ", message);
 
   return true;
@@ -204,6 +215,51 @@ const handleMockUserIntent = (socket, client, payload) => {
   }, MOCK_LISTENING_DELAY_MS);
 };
 
+// Activation is an intent from frontend, not a frontend-owned session_start.
+const handleMicrophoneActivation = (socket, client, payload) => {
+  const rejection = validateMicrophoneActivation(payload);
+  if (rejection) {
+    sendJson(socket, microphoneError(payload?.input_id, rejection));
+    return;
+  }
+  const previous = client.microphoneInput;
+  if (previous?.input_id === payload.input_id) {
+    if (previous.wake_text !== payload.wake_text) {
+      sendJson(socket, microphoneError(payload.input_id, "input_conflict"));
+      return;
+    }
+    // Retries acknowledge the same input without replaying session/greeting.
+    sendJson(socket, microphoneReady(previous));
+    return;
+  }
+  if (client.usedMicrophoneInputs.has(payload.input_id)) {
+    sendJson(socket, microphoneError(payload.input_id, "input_closed"));
+    return;
+  }
+  if (client.scenario?.sessionId || client.frontendSessionActive) {
+    sendJson(socket, microphoneError(payload.input_id, "session_active"));
+    return;
+  }
+  if (client.usedMicrophoneInputs.size >= 1024) {
+    sendJson(socket, microphoneError(payload.input_id, "input_limit"));
+    return;
+  }
+
+  clearTimers(client);
+  client.restartVersion += 1;
+  client.pendingTurn = false;
+  client.sessionId = createSessionId();
+  client.scenario = createScenarioState(client.sessionId);
+  client.snapshotRevision = 0;
+  client.microphoneInput = { input_id: payload.input_id, wake_text: payload.wake_text, samplesReceived: 0 };
+  client.usedMicrophoneInputs.add(payload.input_id);
+  sendJson(socket, { status: "ok", type: "session_start" });
+  // Simulated ASR readiness. No ASR or TTS provider runs in this local stub.
+  sendJson(socket, microphoneReady(client.microphoneInput));
+  sendVoiceState(socket, "thinking");
+  schedule(client, () => sendVoiceState(socket, "waiting"), MOCK_THINKING_DELAY_MS);
+};
+
 const openApiDocument = createOpenApiDocument({
   host: HOST,
   port: PORT,
@@ -273,13 +329,27 @@ webSocketServer.on("connection", (socket) => {
     snapshotRevision: 0,
     pendingTurn: false,
     frontendSessionActive: false,
+    microphoneInput: null,
+    usedMicrophoneInputs: new Set(),
     timers: new Set(),
   };
   clients.set(socket, client);
   sendVoiceState(socket, "waiting");
-  console.log("✅ Frontend подключён и ожидает запуска /cycle");
+  console.log("✅ Frontend подключён и ожидает активации или mock-команды");
 
-  socket.on("message", (rawMessage) => {
+  socket.on("message", (rawMessage, isBinary) => {
+    if (isBinary) {
+      const input = client.microphoneInput;
+      if (!input || !client.frontendSessionActive) {
+        sendJson(socket, microphoneError(input?.input_id, "input_not_ready"));
+      } else if (!rawMessage.length || rawMessage.length % 2 || rawMessage.length > 65536) {
+        sendJson(socket, microphoneError(input.input_id, "invalid_pcm"));
+      } else {
+        // Raw PCM is counted, never retained or logged. This stub does not perform ASR.
+        input.samplesReceived += rawMessage.length / 2;
+      }
+      return;
+    }
     let message;
     try {
       message = JSON.parse(rawMessage.toString());
@@ -289,6 +359,15 @@ webSocketServer.on("connection", (socket) => {
       return;
     }
 
+    if (message?.type === "microphone_activate") {
+      // Do not log locally recognized user text.
+      handleMicrophoneActivation(socket, client, message.payload);
+      return;
+    }
+    if (message?.type === "app_switch") {
+      resetClientSession(socket);
+      return;
+    }
     console.log("⬅️ ", message);
     if (message?.type === "mock_user_intent") {
       handleMockUserIntent(socket, client, message.payload);
