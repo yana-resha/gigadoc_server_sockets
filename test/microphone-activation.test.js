@@ -47,7 +47,7 @@ after(async () => {
   }
 });
 
-async function connect(t) {
+async function connect(t, avatarReady = true) {
   const socket = new WebSocket(`ws://127.0.0.1:${port}/ws/frontend/v1`);
   const messages = [], waiters = new Set();
   socket.on("message", raw => {
@@ -64,6 +64,7 @@ async function connect(t) {
   });
   t.after(() => new Promise(resolve => { socket.once("close", resolve); socket.close(); }));
   await until(items => items.length > 0);
+  if (avatarReady) socket.send(JSON.stringify({ type: "avatar_state", payload: { inputReady: true, hasPendingReply: false, isSpeaking: false } }));
   return { socket, messages, until, send: value => socket.send(JSON.stringify(value)) };
 }
 
@@ -462,4 +463,60 @@ test("OpenAPI describes browser processing scope and silent completion injection
   assert.equal(state.properties.input_id.maxLength, 128);
   assert.equal(state.properties.playback_epoch.minimum, 0);
   assert.deepEqual(state.oneOf[0].required, ["input_id", "playback_epoch"]);
+});
+
+const avatarGate = (inputReady, hasPendingReply = false, isSpeaking = false) => ({ type: 'avatar_state', payload: { inputReady, hasPendingReply, isSpeaking } });
+
+test('unknown renderer readiness holds activation until a complete ready and idle snapshot', async t => {
+  const h = await connect(t, false); h.send(activation());
+  await h.until(items => items.some(item => item.type === 'microphone_ready'));
+  await new Promise(resolve => setTimeout(resolve, 40));
+  assert.equal(h.messages.some(item => item.state === 'thinking'), false);
+  h.send({type:'avatar_state',payload:{isStreaming:true,isSpeaking:false}});
+  h.send(avatarGate(false)); h.send(avatarGate(true, true));
+  await new Promise(resolve => setTimeout(resolve, 40));
+  assert.equal(h.messages.some(item => item.state === 'thinking'), false);
+  h.send(avatarGate(true)); h.send(avatarGate(true));
+  await h.until(items => items.some(item => item.type === 'voice_audio_chunk') && items.at(-1).state === 'waiting');
+  assert.equal(h.messages.filter(item => item.state === 'thinking').length, 1);
+  assert.equal(h.messages.filter(item => item.type === 'voice_audio_chunk').length, 1);
+});
+
+test('question during avatar change preserves the old answer and waits for ready plus playback completion', async t => {
+  const h = await connect(t); h.send(activation());
+  await h.until(items => items.some(item => item.state === 'thinking'));
+  h.send(avatarGate(false));
+  h.socket.send(Buffer.alloc(1024)); h.send(boundary('microphone_speech_started',1,512)); h.send(boundary('microphone_speech_ended',1,512));
+  await h.until(items => items.some(item => item.type === 'microphone_checkpoint'));
+  assert.equal(h.messages.filter(item => item.state === 'thinking').length, 1);
+  await h.until(items => items.some(item => item.type === 'voice_audio_chunk') && items.at(-1).state === 'waiting');
+  h.send(avatarGate(true, true)); h.send(avatarGate(true, false, true));
+  await new Promise(resolve => setTimeout(resolve, 40));
+  assert.equal(h.messages.filter(item => item.state === 'thinking').length, 1);
+  h.send(avatarGate(true)); h.send(avatarGate(true));
+  await h.until(items => items.filter(item => item.type === 'voice_audio_chunk').length === 2 && items.at(-1).state === 'waiting');
+  assert.equal(h.messages.filter(item => item.state === 'thinking').length, 2);
+  assert.equal(h.messages.filter(item => item.type === 'session_start').length, 1);
+});
+
+test('end discards deferred input so readiness cannot revive a closed question', async t => {
+  const h = await connect(t, false); h.send(activation());
+  await h.until(items => items.some(item => item.type === 'microphone_ready'));
+  h.send({type:'microphone_stop',payload:{input_id:'input-one',stream_index:0,reason:'stopped'}});
+  await h.until(items => items.some(item => item.type === 'session_end'));
+  h.send(avatarGate(true)); h.send(activation('input-two'));
+  await h.until(items => items.some(item => item.type === 'voice_audio_chunk'));
+  assert.deepEqual(h.messages.filter(item => item.state === 'thinking').map(item => item.input_id), ['input-two']);
+});
+
+test('TTS failure reports available text explicitly without resetting the session', async t => {
+  const h = await connect(t); h.send(activation());
+  await h.until(items => items.some(item => item.state === 'thinking'));
+  const result=await fetch(`http://127.0.0.1:${port}/mock/reply/fail?code=tts_error`,{method:'POST'});
+  assert.equal((await result.json()).affected,1);
+  await h.until(items => items.at(-1).state === 'listening');
+  const error=h.messages.find(item => item.type === 'voice_reply_error');
+  assert.equal(error.status,'fail'); assert.equal(error.error_code,'tts_error'); assert.equal(error.input_id,'input-one'); assert.equal(error.playback_epoch,0);
+  assert.ok(error.turn_id); assert.match(error.answer_text,/Тестовый ответ/);
+  assert.equal(h.messages.some(item => item.type === 'session_end' || item.type === 'voice_audio_chunk'),false);
 });

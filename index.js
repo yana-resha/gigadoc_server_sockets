@@ -50,12 +50,14 @@ const sendJson = (socket, message) => {
     client.frontendSessionActive = false;
     client.microphoneInput = null;
   }
-  console.log("➡️ ", message.type === "voice_audio_chunk" ? { type: message.type, input_id: message.input_id, playback_epoch: message.playback_epoch, turn_id: message.turn_id, bytes: Buffer.byteLength(message.data, "base64"), end: message.end } : message);
+  console.log("➡️ ", message.type === "voice_audio_chunk" ? { type: message.type, input_id: message.input_id, playback_epoch: message.playback_epoch, turn_id: message.turn_id, bytes: Buffer.byteLength(message.data, "base64"), end: message.end }
+    : message.type === "voice_reply_error" ? { type: message.type, input_id: message.input_id, playback_epoch: message.playback_epoch, turn_id: message.turn_id, error_code: message.error_code, has_answer_text: !!message.answer_text } : message);
 
   return true;
 };
 
-const sendVoiceState = (socket, state, scope) => sendJson(socket, buildVoiceStateMessage(state, scope));
+const sendVoiceState = (socket, state, scope) => sendJson(socket, buildVoiceStateMessage(state,
+  scope ? { input_id: scope.input_id, playback_epoch: scope.playback_epoch } : undefined));
 
 const sendEvents = (socket, events) => {
   events.forEach((event) => {
@@ -68,6 +70,7 @@ const clearTimers = (client) => {
   client.timers.forEach(clearTimeout);
   client.timers.clear();
   client.microphoneReply = null;
+  client.deferredMicrophoneReply = null;
 };
 
 const schedule = (client, callback, delayMs) => {
@@ -221,10 +224,14 @@ const handleMockUserIntent = (socket, client, payload) => {
 const scheduleMicrophoneReply = (socket, client) => {
   const input = client.microphoneInput;
   if (!input) return;
+  if (client.avatarState?.inputReady !== true) {
+    client.deferredMicrophoneReply = { input_id: input.input_id, playback_epoch: input.playbackEpoch };
+    return;
+  }
   const epoch = input.playbackEpoch;
   const inputId = input.input_id;
   const version = client.restartVersion;
-  const task = { input_id: inputId, playback_epoch: epoch };
+  const task = { input_id: inputId, playback_epoch: epoch, turn_id: `${inputId}-reply-${++input.replySeq}` };
   client.microphoneReply = task;
   // Processing starts with a real mock task, never just because PCM or a VAD marker arrived.
   sendVoiceState(socket, "thinking", task);
@@ -232,11 +239,20 @@ const scheduleMicrophoneReply = (socket, client) => {
     if (client.microphoneInput !== input || !client.frontendSessionActive || input.playbackEpoch !== epoch || client.restartVersion !== version) return;
     if (client.microphoneReply === task) client.microphoneReply = null;
     sendJson(socket, { status: "ok", type: "voice_audio_chunk", input_id: inputId, playback_epoch: epoch,
-      turn_id: `${inputId}-reply-${++input.replySeq}`, sentence_index: 1, chunk_index: 1,
+      turn_id: task.turn_id, sentence_index: 1, chunk_index: 1,
       data: Buffer.alloc(Math.round(24000 * 2 * MOCK_REPLY_DURATION_MS / 1000)).toString("base64"), end: true });
     // The task's original scope also applies to completion; never retag a late callback.
     if (!client.microphoneReply) sendVoiceState(socket, "waiting", task);
   }, MOCK_THINKING_DELAY_MS);
+};
+
+const flushDeferredMicrophoneReply = (socket, client) => {
+  const pending = client.deferredMicrophoneReply;
+  const avatar = client.avatarState;
+  if (!pending || !client.frontendSessionActive || !avatar?.inputReady || avatar.isSpeaking || avatar.hasPendingReply || client.microphoneReply) return;
+  client.deferredMicrophoneReply = null;
+  if (pending.input_id === client.microphoneInput?.input_id && pending.playback_epoch === client.microphoneInput.playbackEpoch)
+    scheduleMicrophoneReply(socket, client);
 };
 
 // Activation is an intent from frontend, not a frontend-owned session_start.
@@ -352,15 +368,24 @@ app.post("/mock/asr/fail", (request, response) => {
 });
 
 // Finish processing without audio, preserving the input/session and shared websocket.
-app.post("/mock/reply/fail", (_request, response) => {
+app.post("/mock/reply/fail", (request, response) => {
+  const code = request.query.code || "agent_error";
+  if (!["agent_error", "agent_timeout", "tts_error"].includes(code)) {
+    response.status(400).json({ error: "Unsupported mock reply error code" }); return;
+  }
   let affected = 0;
   for (const [socket, client] of clients) {
     const task = client.microphoneReply;
     if (!task || !client.frontendSessionActive ||
         task.input_id !== client.microphoneInput?.input_id ||
         task.playback_epoch !== client.microphoneInput.playbackEpoch) continue;
+    const deferred = client.deferredMicrophoneReply;
     clearTimers(client);
+    client.deferredMicrophoneReply = deferred;
+    sendJson(socket, { status: "fail", type: "voice_reply_error", ...task, error_code: code,
+      ...(code === "tts_error" ? { answer_text: "Тестовый ответ: этот текст сохранён, но его не удалось озвучить." } : {}) });
     sendVoiceState(socket, "listening", task);
+    flushDeferredMicrophoneReply(socket, client);
     affected++;
   }
   response.json({ affected });
@@ -384,6 +409,8 @@ webSocketServer.on("connection", (socket) => {
     frontendSessionActive: false,
     microphoneInput: null,
     microphoneReply: null,
+    deferredMicrophoneReply: null,
+    avatarState: null,
     usedMicrophoneInputs: new Set(),
     timers: new Set(),
   };
@@ -431,6 +458,14 @@ webSocketServer.on("connection", (socket) => {
       handleMicrophoneActivation(socket, client, message.payload);
       return;
     }
+    if (message?.type === "avatar_state") {
+      const p = message.payload;
+      if (typeof p?.inputReady === "boolean" && typeof p.hasPendingReply === "boolean" && typeof p.isSpeaking === "boolean") {
+        client.avatarState = { inputReady: p.inputReady, hasPendingReply: p.hasPendingReply, isSpeaking: p.isSpeaking };
+        flushDeferredMicrophoneReply(socket, client);
+      }
+      return;
+    }
     if (["microphone_speech_started", "microphone_speech_ended", "microphone_interrupt"].includes(message?.type)) {
       const input = client.microphoneInput;
       const rejection = !client.frontendSessionActive ? "input_not_ready" : validateMicrophoneBoundary(input, message.type, message.payload);
@@ -457,7 +492,7 @@ webSocketServer.on("connection", (socket) => {
         sendJson(socket, { status: "ok", type: "microphone_checkpoint", input_id: input.input_id, stream_index: input.streamIndex, finalized_samples: input.finalizedSamples });
         // Simulate processing only after the ordered PCM tail and VAD end.
         if (![...input.muteRequests.values()].some(request => request.has_question && !request.submitted)) {
-          clearTimers(client);
+          if (client.avatarState?.inputReady === true) clearTimers(client);
           scheduleMicrophoneReply(socket, client);
         }
       }
