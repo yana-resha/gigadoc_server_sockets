@@ -93,6 +93,10 @@ test("wake starts a backend session before readiness/greeting and does not navig
     status: "ok", type: "microphone_ready", input_id: "input-one", stream_index: 0, playback_epoch: 0,
   });
   assert.equal(h.messages[3].state, "thinking");
+  assert.deepEqual(h.messages.slice(3).filter(item => item.type === "voice_state_changed"), [
+    { status: "ok", type: "voice_state_changed", state: "thinking", input_id: "input-one", playback_epoch: 0 },
+    { status: "ok", type: "voice_state_changed", state: "waiting", input_id: "input-one", playback_epoch: 0 },
+  ]);
   assert.equal(h.messages.some(item => item.type === "voice_interrupt"), false);
 });
 
@@ -219,11 +223,13 @@ test("interrupt during thinking cancels the old callback before any turn ID and 
   await h.until(items => items.some(item => item.type === "microphone_ready"));
   h.send({ ...boundary("microphone_speech_started", 1, 0), payload: { ...boundary("microphone_speech_started", 1, 0).payload, interrupt: true, playback_epoch: 1 } });
   h.send(boundary("microphone_speech_ended", 1, 0));
-  await h.until(items => items.some(item => item.type === "voice_audio_chunk"));
+  await h.until(items => items.some(item => item.type === "voice_audio_chunk") && items.at(-1).state === "waiting");
   const audio = h.messages.filter(item => item.type === "voice_audio_chunk");
   assert.equal(audio.length, 1);
   assert.equal(audio[0].playback_epoch, 1);
   assert.equal(audio[0].input_id, "input-one");
+  const states = h.messages.filter(item => item.type === "voice_state_changed" && item.input_id);
+  assert.deepEqual(states.map(item => [item.state, item.playback_epoch]), [["thinking", 0], ["thinking", 1], ["waiting", 1]]);
   assert.equal(h.messages.filter(item => item.type === "session_start").length, 1);
   assert.equal(h.messages.some(item => item.type === "voice_interrupt"), false);
 });
@@ -374,5 +380,86 @@ test("recovery finalizes an unsent VAD-end from the snapshot after replay, witho
   await h.until(items => items.some(item => item.type === "microphone_ready" && item.stream_index === 1));
   h.socket.send(Buffer.alloc(1024));
   await h.until(items => items.some(item => item.type === "microphone_checkpoint" && item.stream_index === 1));
+  await h.until(items => items.filter(item => item.state === "thinking").length === 2);
+  assert.equal(h.messages.at(-1).type, "voice_state_changed");
+  assert.equal(h.messages.at(-1).state, "thinking", "the recovered question starts a processing task");
+  assert.equal(h.messages.at(-1).input_id, "input-one");
+  assert.equal(h.messages.at(-1).playback_epoch, 0);
   assert.equal(h.messages.some(item => item.error_code === "invalid_recovery"), false);
+});
+
+test("raw PCM and speech-start do not begin another thinking; accepted VAD-end does", async t => {
+  const h = await connect(t); h.send(activation());
+  await h.until(items => items.some(item => item.type === "microphone_ready") && items.at(-1).state === "waiting");
+  const before = h.messages.length;
+  h.socket.send(Buffer.alloc(1024)); h.send(boundary("microphone_speech_started", 1, 512));
+  await new Promise(resolve => setTimeout(resolve, 40));
+  assert.equal(h.messages.length, before);
+  h.send(boundary("microphone_speech_ended", 1, 512));
+  await h.until(items => items.slice(before).some(item => item.state === "thinking"));
+  assert.equal(h.messages.at(-1).playback_epoch, 0);
+});
+
+test("deferred mute question does not create thinking or cancel the current reply before submit", async t => {
+  const h = await connect(t); h.send(activation());
+  await h.until(items => items.some(item => item.state === "thinking"));
+  h.socket.send(Buffer.alloc(1024)); h.send(boundary("microphone_speech_started", 1, 512));
+  h.send(mute({ speech_seq: 1, samples_sent: 512 }));
+  await h.until(items => items.some(item => item.type === "microphone_muted"));
+  h.send(resume());
+  await h.until(items => items.some(item => item.type === "microphone_ready" && item.stream_index === 1));
+  for (const type of ["microphone_speech_started", "microphone_speech_ended"]) {
+    const marker = boundary(type, 1, 0); marker.payload.stream_index = 1; h.send(marker);
+  }
+  await h.until(items => items.some(item => item.type === "microphone_checkpoint" && item.stream_index === 1));
+  assert.equal(h.messages.filter(item => item.state === "thinking").length, 1);
+  await h.until(items => items.some(item => item.type === "voice_audio_chunk") && items.at(-1).state === "waiting");
+  h.send(submitMute({ interrupt: false, playback_epoch: 0 }));
+  await h.until(items => items.filter(item => item.type === "voice_audio_chunk").length === 2 && items.at(-1).state === "waiting");
+  assert.equal(h.messages.filter(item => item.state === "thinking").length, 2);
+  assert.equal(h.messages.some(item => item.type === "microphone_error"), false);
+});
+
+test("reply failure completes thinking without audio or session reset and permits another question", async t => {
+  const h = await connect(t); h.send(activation());
+  await h.until(items => items.some(item => item.state === "thinking"));
+  const result = await fetch(`http://127.0.0.1:${port}/mock/reply/fail`, { method: "POST" });
+  assert.equal(result.status, 200); assert.equal((await result.json()).affected, 1);
+  await h.until(items => items.at(-1).state === "listening");
+  assert.deepEqual(h.messages.at(-1), { status: "ok", type: "voice_state_changed", state: "listening", input_id: "input-one", playback_epoch: 0 });
+  await new Promise(resolve => setTimeout(resolve, 950));
+  assert.equal(h.messages.some(item => item.type === "voice_audio_chunk" || item.type === "session_end"), false);
+  assert.equal(h.socket.readyState, WebSocket.OPEN);
+  const idle = await fetch(`http://127.0.0.1:${port}/mock/reply/fail`, { method: "POST" });
+  assert.equal((await idle.json()).affected, 0, "completed processing cannot fail twice");
+  h.send(boundary("microphone_speech_started", 1, 0)); h.send(boundary("microphone_speech_ended", 1, 0));
+  await h.until(items => items.some(item => item.type === "voice_audio_chunk") && items.at(-1).state === "waiting");
+  assert.equal(h.messages.filter(item => item.state === "thinking").length, 2);
+  assert.equal(h.messages.filter(item => item.type === "session_start").length, 1);
+});
+
+test("mute and ASR recovery preserve processing scope without stream_index", async t => {
+  for (const action of ["mute", "recovery"]) {
+    const h = await connect(t); h.send(activation());
+    await h.until(items => items.some(item => item.state === "thinking"));
+    if (action === "mute") h.send(mute());
+    else {
+      await fetch(`http://127.0.0.1:${port}/mock/asr/fail`, { method: "POST" });
+      await h.until(items => items.some(item => item.recoverable));
+      h.send(recover({ recovery: { previous_stream_index: 0, samples_sent: 0, speech_seq: 0, speech_open: false } }));
+    }
+    await h.until(items => items.some(item => item.type === "voice_audio_chunk") && items.at(-1).state === "waiting");
+    const states = h.messages.filter(item => item.type === "voice_state_changed" && item.input_id);
+    assert.deepEqual(states.map(item => [item.state, item.playback_epoch]), [["thinking", 0], ["waiting", 0]]);
+    assert.equal(states.some(item => "stream_index" in item), false);
+  }
+});
+
+test("OpenAPI describes browser processing scope and silent completion injection", async () => {
+  const schema = await (await fetch(`http://127.0.0.1:${port}/openapi.json`)).json();
+  assert.ok(schema.paths["/mock/reply/fail"].post);
+  const state = schema.components.schemas.VoiceStateChanged;
+  assert.equal(state.properties.input_id.maxLength, 128);
+  assert.equal(state.properties.playback_epoch.minimum, 0);
+  assert.deepEqual(state.oneOf[0].required, ["input_id", "playback_epoch"]);
 });

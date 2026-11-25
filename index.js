@@ -55,7 +55,7 @@ const sendJson = (socket, message) => {
   return true;
 };
 
-const sendVoiceState = (socket, state) => sendJson(socket, buildVoiceStateMessage(state));
+const sendVoiceState = (socket, state, scope) => sendJson(socket, buildVoiceStateMessage(state, scope));
 
 const sendEvents = (socket, events) => {
   events.forEach((event) => {
@@ -67,6 +67,7 @@ const sendEvents = (socket, events) => {
 const clearTimers = (client) => {
   client.timers.forEach(clearTimeout);
   client.timers.clear();
+  client.microphoneReply = null;
 };
 
 const schedule = (client, callback, delayMs) => {
@@ -223,12 +224,18 @@ const scheduleMicrophoneReply = (socket, client) => {
   const epoch = input.playbackEpoch;
   const inputId = input.input_id;
   const version = client.restartVersion;
+  const task = { input_id: inputId, playback_epoch: epoch };
+  client.microphoneReply = task;
+  // Processing starts with a real mock task, never just because PCM or a VAD marker arrived.
+  sendVoiceState(socket, "thinking", task);
   schedule(client, () => {
     if (client.microphoneInput !== input || !client.frontendSessionActive || input.playbackEpoch !== epoch || client.restartVersion !== version) return;
+    if (client.microphoneReply === task) client.microphoneReply = null;
     sendJson(socket, { status: "ok", type: "voice_audio_chunk", input_id: inputId, playback_epoch: epoch,
       turn_id: `${inputId}-reply-${++input.replySeq}`, sentence_index: 1, chunk_index: 1,
       data: Buffer.alloc(Math.round(24000 * 2 * MOCK_REPLY_DURATION_MS / 1000)).toString("base64"), end: true });
-    sendVoiceState(socket, "waiting");
+    // The task's original scope also applies to completion; never retag a late callback.
+    if (!client.microphoneReply) sendVoiceState(socket, "waiting", task);
   }, MOCK_THINKING_DELAY_MS);
 };
 
@@ -273,7 +280,6 @@ const handleMicrophoneActivation = (socket, client, payload) => {
   sendJson(socket, { status: "ok", type: "session_start" });
   // Simulated ASR readiness. No ASR or TTS provider runs in this local stub.
   sendJson(socket, microphoneReady(client.microphoneInput));
-  sendVoiceState(socket, "thinking");
   scheduleMicrophoneReply(socket, client);
 };
 
@@ -345,6 +351,21 @@ app.post("/mock/asr/fail", (request, response) => {
   response.json({ affected });
 });
 
+// Finish processing without audio, preserving the input/session and shared websocket.
+app.post("/mock/reply/fail", (_request, response) => {
+  let affected = 0;
+  for (const [socket, client] of clients) {
+    const task = client.microphoneReply;
+    if (!task || !client.frontendSessionActive ||
+        task.input_id !== client.microphoneInput?.input_id ||
+        task.playback_epoch !== client.microphoneInput.playbackEpoch) continue;
+    clearTimers(client);
+    sendVoiceState(socket, "listening", task);
+    affected++;
+  }
+  response.json({ affected });
+});
+
 app.post("/reset", (_request, response) => {
   const resetClients = getConnectedSockets().filter(resetClientSession).length;
   response.json({ status: "reset", clients: resetClients });
@@ -362,6 +383,7 @@ webSocketServer.on("connection", (socket) => {
     pendingTurn: false,
     frontendSessionActive: false,
     microphoneInput: null,
+    microphoneReply: null,
     usedMicrophoneInputs: new Set(),
     timers: new Set(),
   };
@@ -434,9 +456,10 @@ webSocketServer.on("connection", (socket) => {
         input.finalizedSamples = input.samplesReceived;
         sendJson(socket, { status: "ok", type: "microphone_checkpoint", input_id: input.input_id, stream_index: input.streamIndex, finalized_samples: input.finalizedSamples });
         // Simulate processing only after the ordered PCM tail and VAD end.
-        clearTimers(client);
-        sendVoiceState(socket, "thinking");
-        if (![...input.muteRequests.values()].some(request => request.has_question && !request.submitted)) scheduleMicrophoneReply(socket, client);
+        if (![...input.muteRequests.values()].some(request => request.has_question && !request.submitted)) {
+          clearTimers(client);
+          scheduleMicrophoneReply(socket, client);
+        }
       }
       return;
     }
@@ -487,7 +510,7 @@ webSocketServer.on("connection", (socket) => {
         // One recognition buffer, including any input deferred while the avatar changes.
         for (const item of input.muteRequests.values()) item.submitted = true;
         if (p.interrupt) { input.playbackEpoch = p.playback_epoch; clearTimers(client); client.pendingTurn = false; }
-        sendVoiceState(socket, "thinking"); scheduleMicrophoneReply(socket, client);
+        scheduleMicrophoneReply(socket, client);
         console.info("🎤 Сохранённый при mute вопрос обработан один раз (mock)", { input_id: input.input_id, playback_epoch: input.playbackEpoch });
       }
       return;
