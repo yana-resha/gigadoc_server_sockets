@@ -12,7 +12,7 @@ const {
 const { createOpenApiDocument } = require("./lib/openapi");
 const { createScenarioState, transitionScenario } = require("./lib/state-machine");
 const { transitionUnrestrictedScenario } = require("./lib/unrestricted-scenario");
-const { validateMicrophoneActivation, microphoneReady, microphoneError } = require("./lib/microphone");
+const { validateMicrophoneActivation, validateMicrophoneBoundary, microphoneReady, microphoneError } = require("./lib/microphone");
 
 const PORT = Number(process.env.PORT) || 8081;
 const HOST = "127.0.0.1";
@@ -251,7 +251,7 @@ const handleMicrophoneActivation = (socket, client, payload) => {
   client.sessionId = createSessionId();
   client.scenario = createScenarioState(client.sessionId);
   client.snapshotRevision = 0;
-  client.microphoneInput = { input_id: payload.input_id, wake_text: payload.wake_text, samplesReceived: 0 };
+  client.microphoneInput = { input_id: payload.input_id, wake_text: payload.wake_text, samplesReceived: 0, speechSeq: 0, speechOpen: false };
   client.usedMicrophoneInputs.add(payload.input_id);
   sendJson(socket, { status: "ok", type: "session_start" });
   // Simulated ASR readiness. No ASR or TTS provider runs in this local stub.
@@ -346,6 +346,7 @@ webSocketServer.on("connection", (socket) => {
         sendJson(socket, microphoneError(input.input_id, "invalid_pcm"));
       } else {
         // Raw PCM is counted, never retained or logged. This stub does not perform ASR.
+        if (input.samplesReceived === 0) console.info("🎤 Первый PCM микрофона принят", { input_id: input.input_id, sample_rate: 16000 });
         input.samplesReceived += rawMessage.length / 2;
       }
       return;
@@ -362,6 +363,36 @@ webSocketServer.on("connection", (socket) => {
     if (message?.type === "microphone_activate") {
       // Do not log locally recognized user text.
       handleMicrophoneActivation(socket, client, message.payload);
+      return;
+    }
+    if (["microphone_speech_started", "microphone_speech_ended"].includes(message?.type)) {
+      const input = client.microphoneInput;
+      const rejection = !client.frontendSessionActive ? "input_not_ready" : validateMicrophoneBoundary(input, message.type, message.payload);
+      if (rejection) {
+        sendJson(socket, microphoneError(message.payload?.input_id, rejection));
+        return;
+      }
+      input.speechOpen = message.type === "microphone_speech_started";
+      input.speechSeq = message.payload.speech_seq;
+      console.info(input.speechOpen ? "🎤 Начало речи принято" : "🎤 Конец речи принят; ASR в стабе нет", { ...message.payload });
+      if (!input.speechOpen) {
+        // Simulate processing only after the ordered PCM tail and VAD end.
+        clearTimers(client);
+        sendVoiceState(socket, "thinking");
+        schedule(client, () => sendVoiceState(socket, "waiting"), MOCK_THINKING_DELAY_MS);
+      }
+      return;
+    }
+    if (message?.type === "microphone_stop") {
+      const p = message.payload;
+      if (!p || p.stream_index !== 0 || !["stopped", "error"].includes(p.reason)) {
+        sendJson(socket, microphoneError(p?.input_id, "invalid_stop"));
+      } else if (client.microphoneInput?.input_id === p.input_id) {
+        console.info("🎤 Голосовой ввод остановлен фронтом", { input_id: p.input_id, reason: p.reason });
+        resetClientSession(socket);
+      } else if (!client.usedMicrophoneInputs.has(p.input_id)) {
+        sendJson(socket, microphoneError(p.input_id, "input_not_ready"));
+      }
       return;
     }
     if (message?.type === "app_switch") {

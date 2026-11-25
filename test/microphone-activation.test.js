@@ -155,3 +155,60 @@ test("reset closes the input; an old retry cannot revive it, and a fresh wake ca
   await h.until(items => items.some(item => item.type === "microphone_ready" && item.input_id === "fresh-input"));
   assert.equal(h.messages.filter(item => item.type === "microphone_ready").at(-1).input_id, "fresh-input");
 });
+
+const boundary = (type, speechSeq, samplesSent, inputId = "input-one") => ({
+  type, payload: { input_id: inputId, stream_index: 0, speech_seq: speechSeq, samples_sent: samplesSent,
+    ...(type === "microphone_speech_started" ? { interrupt: false, playback_epoch: 0 } : {}),
+  },
+});
+
+test("ordered PCM/start/tail/end validates sample counters and simulates processing only at the end", async t => {
+  const h = await connect(t);
+  h.send(activation());
+  await h.until(items => items.some(item => item.type === "microphone_ready") && items.at(-1).state === "waiting");
+  const startCount = h.messages.length;
+  h.socket.send(Buffer.alloc(1024));
+  h.send(boundary("microphone_speech_started", 1, 512));
+  h.socket.send(Buffer.alloc(1024));
+  h.send(boundary("microphone_speech_ended", 1, 1024));
+  await h.until(items => items.slice(startCount).some(item => item.state === "thinking") && items.at(-1).state === "waiting");
+  assert.equal(h.messages.some(item => item.type === "microphone_error"), false);
+  h.socket.send(Buffer.alloc(1024));
+  h.send(boundary("microphone_speech_started", 2, 1536));
+  h.send(boundary("microphone_speech_ended", 2, 1536));
+  await h.until(items => items.filter(item => item.state === "thinking").length === 3);
+  assert.equal(h.messages.some(item => item.type === "voice_interrupt"), false);
+});
+
+test("stale input, incorrect counters and invalid VAD ordering cannot finalize a question", async t => {
+  const h = await connect(t);
+  h.send(activation());
+  await h.until(items => items.some(item => item.type === "microphone_ready"));
+  h.send(boundary("microphone_speech_started", 1, 0, "old-input"));
+  await h.until(items => items.some(item => item.error_code === "input_not_ready"));
+  h.send(boundary("microphone_speech_ended", 1, 0));
+  await h.until(items => items.some(item => item.error_code === "invalid_speech_order"));
+  h.send(boundary("microphone_speech_started", 1, 512));
+  await h.until(items => items.some(item => item.error_code === "samples_mismatch"));
+  h.send({ ...boundary("microphone_speech_started", 1, 0), payload: { ...boundary("microphone_speech_started", 1, 0).payload, interrupt: true } });
+  await h.until(items => items.some(item => item.error_code === "unsupported_interrupt"));
+});
+
+test("microphone_stop closes ASR input and session and rejects old PCM before a fresh activation", async t => {
+  const h = await connect(t);
+  h.send(activation());
+  await h.until(items => items.some(item => item.type === "microphone_ready"));
+  const stop = { type: "microphone_stop", payload: { input_id: "input-one", stream_index: 0, reason: "stopped" } };
+  h.send(stop);
+  await h.until(items => items.some(item => item.type === "session_end"));
+  assert.equal(h.messages.find(item => item.type === "session_end").input_id, "input-one");
+  h.send(stop);
+  h.socket.send(Buffer.alloc(1024));
+  await h.until(items => items.some(item => item.error_code === "input_not_ready"));
+  h.send(activation("fresh-input"));
+  await h.until(items => items.some(item => item.type === "microphone_ready" && item.input_id === "fresh-input"));
+  h.send(boundary("microphone_speech_started", 1, 0, "fresh-input"));
+  h.send(boundary("microphone_speech_ended", 1, 0, "fresh-input"));
+  await h.until(items => items.some(item => item.state === "thinking" && item.input_id === "fresh-input"));
+  assert.equal(h.messages.some(item => item.error_code === "samples_mismatch"), false);
+});
