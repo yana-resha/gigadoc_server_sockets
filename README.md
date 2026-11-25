@@ -204,3 +204,28 @@ submit не создаёт новую генерацию. При отложен�
 потока начинаются с нуля, speech_seq первого start — 1. Повтор session_start
 и приветствие не отправляются. Ввод до ready и PCM во время mute запрещены.
 Обычный stop reason stopped/error по-прежнему завершает всю сессию.
+
+
+## Восстановление ASR и ошибки
+
+Для приёмки frontend `POST /mock/asr/fail` имитирует обрыв готового ASR,
+сохраняя общий WebSocket, сессию и текущий mock-ответ. `?mode=retry_error`
+отказывает следующему recovery-resume, `?mode=timeout` не отдаёт ready.
+В production backend такой диагностической ручки не требуется.
+
+`microphone_error` получает stream_index и recoverable: true. Frontend
+пытается восстановиться один раз через 500 мс; источник — установленный ASR.
+`microphone_resume.payload.recovery` содержит previous_stream_index,
+samples_sent, speech_seq, speech_open старого потока. Stub переносит VAD-состояние
+и lastSubmittedSpeechSeq, а новый ready.recovery сообщает актуальную границу
+finalized_samples прежнего потока. Сэмплы нового потока считаются с 0,
+VAD sequence продолжается. Повтор resume не создаёт вопрос или сессию заново.
+
+Для реального ASR checkpoint соответствует сохранённому full, не простому
+приёму PCM. Stub имитирует full/checkpoint на VAD-end; если end оставался
+в snapshot отказавшего потока, первый replay имитирует завершение ASR.
+Это не проверка качества распознавания или фактической стыковки final/partial.
+Незавершённый partial реальный backend заменяет новым, final-сегменты и ID
+уже отправленного агенту вопроса сохраняет. Кнопка frontend «Повторить запуск»
+после окончательной ошибки освобождает старый capture/Worker и возвращает
+к локальному приветствию без reload.

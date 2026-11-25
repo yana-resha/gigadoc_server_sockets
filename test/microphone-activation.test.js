@@ -315,3 +315,64 @@ test("mute carries a cancellation whose VAD marker was still unsent; discarded m
   await h.until(items => items.some(item => item.type === "voice_audio_chunk"));
   assert.deepEqual(h.messages.filter(item => item.type === "voice_audio_chunk").map(item => item.playback_epoch), [1]);
 });
+
+const recover = (overrides = {}) => ({ type: "microphone_resume", payload: { input_id: "input-one", stream_index: 1, playback_epoch: 0,
+  recovery: { previous_stream_index: 0, samples_sent: 512, speech_seq: 1, speech_open: true }, ...overrides } });
+
+test("ASR reconnect preserves session, reports finalized checkpoint and continues the current VAD sequence", async t => {
+  const h = await connect(t); h.send(activation());
+  await h.until(items => items.some(item => item.type === "microphone_ready"));
+  h.socket.send(Buffer.alloc(1024)); h.send(boundary("microphone_speech_started", 1, 512));
+  const fault = await fetch(`http://127.0.0.1:${port}/mock/asr/fail`, { method: "POST" }); assert.equal(fault.status, 200);
+  await h.until(items => items.some(item => item.recoverable === true));
+  h.send(recover());
+  await h.until(items => items.some(item => item.type === "microphone_ready" && item.stream_index === 1));
+  assert.deepEqual(h.messages.find(item => item.type === "microphone_ready" && item.stream_index === 1).recovery, { previous_stream_index: 0, finalized_samples: 0 });
+  h.socket.send(Buffer.alloc(1024));
+  const end = boundary("microphone_speech_ended", 1, 512); end.payload.stream_index = 1; h.send(end);
+  await h.until(items => items.some(item => item.type === "microphone_checkpoint" && item.stream_index === 1));
+  assert.equal(h.messages.filter(item => item.type === "session_start").length, 1);
+  assert.equal(h.messages.some(item => item.error_code === "invalid_speech_order" || item.error_code === "invalid_recovery" || item.type === "session_end"), false);
+});
+
+test("recovery keeps already-submitted question and late ready retry cannot generate it twice", async t => {
+  const h = await connect(t); h.send(activation());
+  await h.until(items => items.some(item => item.type === "microphone_ready"));
+  h.socket.send(Buffer.alloc(1024)); h.send(boundary("microphone_speech_started", 1, 512)); h.send(boundary("microphone_speech_ended", 1, 512));
+  await h.until(items => items.some(item => item.type === "microphone_checkpoint"));
+  await fetch(`http://127.0.0.1:${port}/mock/asr/fail`, { method: "POST" });
+  await h.until(items => items.some(item => item.recoverable));
+  const request = recover({ recovery: { previous_stream_index: 0, samples_sent: 512, speech_seq: 1, speech_open: false } });
+  h.send(request);
+  await h.until(items => items.some(item => item.type === "microphone_ready" && item.stream_index === 1));
+  assert.equal(h.messages.find(item => item.type === "microphone_ready" && item.stream_index === 1).recovery.finalized_samples, 512);
+  h.send(request);
+  await h.until(items => items.filter(item => item.type === "microphone_ready" && item.stream_index === 1).length === 2);
+  await h.until(items => items.some(item => item.type === "voice_audio_chunk"));
+  assert.equal(h.messages.filter(item => item.type === "voice_audio_chunk").length, 1);
+  assert.equal(h.messages.filter(item => item.type === "session_start").length, 1);
+});
+
+test("stub fault injection can fail the replacement ASR without closing the shared websocket", async t => {
+  const h = await connect(t); h.send(activation());
+  await h.until(items => items.some(item => item.type === "microphone_ready"));
+  await fetch(`http://127.0.0.1:${port}/mock/asr/fail?mode=retry_error`, { method: "POST" });
+  await h.until(items => items.some(item => item.recoverable));
+  h.send(recover({ recovery: { previous_stream_index: 0, samples_sent: 0, speech_seq: 0, speech_open: false } }));
+  await h.until(items => items.some(item => item.error_code === "asr_reconnect_failed"));
+  assert.equal(h.socket.readyState, 1);
+  assert.equal(h.messages.at(-1).stream_index, 1);
+});
+
+test("recovery finalizes an unsent VAD-end from the snapshot after replay, without waiting for another utterance", async t => {
+  const h = await connect(t); h.send(activation());
+  await h.until(items => items.some(item => item.type === "microphone_ready"));
+  h.socket.send(Buffer.alloc(1024)); h.send(boundary("microphone_speech_started", 1, 512));
+  await fetch(`http://127.0.0.1:${port}/mock/asr/fail`, { method: "POST" });
+  await h.until(items => items.some(item => item.recoverable));
+  h.send(recover({ recovery: { previous_stream_index: 0, samples_sent: 512, speech_seq: 1, speech_open: false } }));
+  await h.until(items => items.some(item => item.type === "microphone_ready" && item.stream_index === 1));
+  h.socket.send(Buffer.alloc(1024));
+  await h.until(items => items.some(item => item.type === "microphone_checkpoint" && item.stream_index === 1));
+  assert.equal(h.messages.some(item => item.error_code === "invalid_recovery"), false);
+});

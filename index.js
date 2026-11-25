@@ -268,7 +268,7 @@ const handleMicrophoneActivation = (socket, client, payload) => {
   client.sessionId = createSessionId();
   client.scenario = createScenarioState(client.sessionId);
   client.snapshotRevision = 0;
-  client.microphoneInput = { input_id: payload.input_id, wake_text: payload.wake_text, samplesReceived: 0, speechSeq: 0, speechOpen: false, playbackEpoch: 0, replySeq: 0, bargeGuard: false, streamIndex: 0, readyEpoch: 0, muted: false, muteRequests: new Map() };
+  client.microphoneInput = { input_id: payload.input_id, wake_text: payload.wake_text, samplesReceived: 0, speechSeq: 0, speechOpen: false, playbackEpoch: 0, replySeq: 0, bargeGuard: false, streamIndex: 0, readyEpoch: 0, finalizedSamples: 0, lastSubmittedSpeechSeq: 0, asrFailed: false, muted: false, muteRequests: new Map() };
   client.usedMicrophoneInputs.add(payload.input_id);
   sendJson(socket, { status: "ok", type: "session_start" });
   // Simulated ASR readiness. No ASR or TTS provider runs in this local stub.
@@ -330,6 +330,21 @@ app.post("/decline-measurements", async (_request, response) => {
   response.json({ status: "started", scenario: "measurements_declined", clients: sessionIds.length });
 });
 
+// Local fault injection for browser acceptance; never connects a real ASR.
+app.post("/mock/asr/fail", (request, response) => {
+  let affected = 0;
+  for (const [socket, client] of clients) {
+    const input = client.microphoneInput;
+    if (!input || input.muted || !client.frontendSessionActive) continue;
+    input.asrFailed = true;
+    input.failNextRecovery = request.query.mode === "retry_error";
+    input.silenceNextRecovery = request.query.mode === "timeout";
+    sendJson(socket, { ...microphoneError(input.input_id, "asr_disconnected"), stream_index: input.streamIndex, recoverable: true });
+    affected++;
+  }
+  response.json({ affected });
+});
+
 app.post("/reset", (_request, response) => {
   const resetClients = getConnectedSockets().filter(resetClientSession).length;
   response.json({ status: "reset", clients: resetClients });
@@ -365,6 +380,18 @@ webSocketServer.on("connection", (socket) => {
         // Raw PCM is counted, never retained or logged. This stub does not perform ASR.
         if (input.samplesReceived === 0) console.info("🎤 Первый PCM микрофона принят", { input_id: input.input_id, sample_rate: 16000 });
         input.samplesReceived += rawMessage.length / 2;
+        if (input.recoveredPending && !input.asrFailed) {
+          input.recoveredPending = false;
+          input.lastSubmittedSpeechSeq = input.speechSeq;
+          // Simulate ASR full for a VAD-end that was queued when the old ASR failed.
+          const streamIndex = input.streamIndex, epoch = input.playbackEpoch;
+          schedule(client, () => {
+            if (client.microphoneInput !== input || input.streamIndex !== streamIndex || input.playbackEpoch !== epoch || input.asrFailed || input.muted) return;
+            input.finalizedSamples = input.samplesReceived;
+            sendJson(socket, { status: "ok", type: "microphone_checkpoint", input_id: input.input_id, stream_index: input.streamIndex, finalized_samples: input.finalizedSamples });
+            scheduleMicrophoneReply(socket, client);
+          }, 0);
+        }
       }
       return;
     }
@@ -402,7 +429,10 @@ webSocketServer.on("connection", (socket) => {
       input.speechOpen = message.type === "microphone_speech_started";
       input.speechSeq = message.payload.speech_seq;
       console.info(input.speechOpen ? "🎤 Начало речи принято" : "🎤 Конец речи принят; ASR в стабе нет", { ...message.payload });
-      if (!input.speechOpen) {
+      if (!input.speechOpen && !input.asrFailed && input.speechSeq > input.lastSubmittedSpeechSeq) {
+        input.lastSubmittedSpeechSeq = input.speechSeq;
+        input.finalizedSamples = input.samplesReceived;
+        sendJson(socket, { status: "ok", type: "microphone_checkpoint", input_id: input.input_id, stream_index: input.streamIndex, finalized_samples: input.finalizedSamples });
         // Simulate processing only after the ordered PCM tail and VAD end.
         clearTimers(client);
         sendVoiceState(socket, "thinking");
@@ -416,11 +446,32 @@ webSocketServer.on("connection", (socket) => {
         sendJson(socket, microphoneError(p?.input_id, "input_not_ready"));
       } else if (p.stream_index === input.streamIndex && !input.muted && p.playback_epoch === input.readyEpoch) {
         sendJson(socket, microphoneReady(input));
+      } else if (p.recovery) {
+        const r = p.recovery;
+        if (!input.asrFailed || input.muted || p.stream_index !== input.streamIndex + 1 || !Number.isSafeInteger(p.playback_epoch) || p.playback_epoch < input.playbackEpoch ||
+            r.previous_stream_index !== input.streamIndex || !Number.isSafeInteger(r.samples_sent) || r.samples_sent > input.samplesReceived || r.samples_sent < input.finalizedSamples ||
+            !Number.isSafeInteger(r.speech_seq) || r.speech_seq < input.speechSeq || typeof r.speech_open !== "boolean") {
+          sendJson(socket, microphoneError(p.input_id, "invalid_recovery")); return;
+        }
+        input.readyRecovery = { previous_stream_index: input.streamIndex, finalized_samples: input.finalizedSamples };
+        if (p.playback_epoch > input.playbackEpoch) { clearTimers(client); client.pendingTurn = false; input.playbackEpoch = p.playback_epoch; }
+        input.streamIndex = p.stream_index; input.readyEpoch = p.playback_epoch;
+        input.samplesReceived = 0; input.finalizedSamples = 0; input.speechSeq = r.speech_seq; input.speechOpen = r.speech_open;
+        input.recoveredPending = !r.speech_open && r.speech_seq > input.lastSubmittedSpeechSeq;
+        if (input.failNextRecovery) {
+          input.failNextRecovery = false;
+          sendJson(socket, { ...microphoneError(input.input_id, "asr_reconnect_failed"), stream_index: input.streamIndex, recoverable: true });
+        } else if (!input.silenceNextRecovery) {
+          input.asrFailed = false;
+          console.info("🎤 ASR восстановлен; принятые вопросы сохранены (mock)", { input_id: input.input_id, stream_index: input.streamIndex, checkpoint: input.readyRecovery.finalized_samples });
+          sendJson(socket, microphoneReady(input));
+        }
       } else if (!input.muted || p.stream_index !== input.streamIndex + 1 || p.playback_epoch !== input.playbackEpoch) {
         sendJson(socket, microphoneError(p.input_id, "invalid_resume"));
       } else {
+        input.readyRecovery = null; input.asrFailed = false;
         input.streamIndex = p.stream_index; input.readyEpoch = p.playback_epoch;
-        input.samplesReceived = 0; input.speechSeq = 0; input.speechOpen = false; input.muted = false;
+        input.samplesReceived = 0; input.finalizedSamples = 0; input.lastSubmittedSpeechSeq = 0; input.speechSeq = 0; input.speechOpen = false; input.muted = false;
         console.info("🎤 Открыт свежий mock ASR в прежней сессии", { input_id: input.input_id, stream_index: input.streamIndex });
         sendJson(socket, microphoneReady(input));
       }
@@ -459,7 +510,7 @@ webSocketServer.on("connection", (socket) => {
             // Mute discarded unsent audio/markers; retain an already-decided local cancellation.
             input.playbackEpoch = p.playback_epoch; clearTimers(client); client.pendingTurn = false;
           }
-          input.muted = true; input.speechOpen = false;
+          input.muted = true; input.speechOpen = false; input.asrFailed = false; input.readyRecovery = null;
           const result = { status: "ok", type: "microphone_muted", input_id: input.input_id, stream_index: input.streamIndex, playback_epoch: input.playbackEpoch, has_question: hasQuestion };
           input.muteRequests.set(input.streamIndex, { message: result, has_question: hasQuestion, submitted: false });
           console.info("🎤 ASR закрыт; сессия и ответ сохранены (mock)", { input_id: input.input_id, has_question: hasQuestion });
