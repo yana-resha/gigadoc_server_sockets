@@ -84,6 +84,11 @@ isSpeaking=false и hasPendingReply=false. Повторный snapshot не по
 ответ. Смена эпохи/end/reset удаляет старый pending; это один mock-вопрос,
 а не реализация RecognitionBuffer. Реальные ASR-фильтры проверяются отдельно.
 
+Frontend снимает pending playback после отправки последнего PCM и затихания
+возвращённой дорожки, как в референсе; служебный renderer eos очередь не
+переключает. Формат mock-PCM и end всего ответа сохраняются, новых сообщений
+для этого нет. input gate по-прежнему ждёт актуальный avatar_state.
+
 ## Thinking browser input: серверный статус обработки
 
 ASR-текст и запуск агента принадлежат backend. Поэтому VAD-end означает
