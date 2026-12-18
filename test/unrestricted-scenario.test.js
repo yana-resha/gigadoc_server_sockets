@@ -81,3 +81,59 @@ test("repeated end actions do not create a session or emit a transient session_s
     assert.deepEqual(result.events, [{ status: "ok", type: "session_end" }]);
   }
 });
+
+function runCamera(state, mode, action) {
+  const opened = apply(state, "camera", { action: "open", mode }).state;
+  const { step_attempt_id } = opened.camera;
+  const result = apply(opened, "camera", { action, step_attempt_id });
+  assert.equal(result.events.at(-1).status, "ok");
+  return { state: result.state, attempt: step_attempt_id };
+}
+
+function readResult(state, zone, revision = 1) {
+  return buildMeasurementSnapshot(state.sessionId, [], revision, state)
+    .data.zones.find(z => z.zone_id === zone).checkups[0]?.results[0];
+}
+
+test("a skin retry after partial success keeps the original FPG attempt", () => {
+  const first = runCamera(null, "both", "partial_fpg");
+  assert.equal(readResult(first.state, "derm"), undefined);
+  const retry = runCamera(first.state, "derm", "success");
+  assert.notEqual(first.attempt, retry.attempt);
+  assert.equal(readResult(retry.state, "fpg").step_attempt_id, first.attempt);
+  assert.equal(readResult(retry.state, "derm").step_attempt_id, retry.attempt);
+  assert.deepEqual(retry.state.completedMeasurements, ["skin"]);
+});
+
+test("ECG rejection, reset and successful retry preserve camera results and attempt IDs", () => {
+  const data = { measurement: "cardio" };
+  const { state: initial, attempt } = runCamera(null, "both", "success");
+  const start = (state) => apply(apply(state, "select_measurement", data).state, "start_measurement", data).state;
+  const rejected = apply(start(initial), "complete_measurement", { ...data, rejected: true });
+  assert.deepEqual(rejected.events.map(e => e.type), ["measurement_results_ready"]);
+  assert.deepEqual(rejected.events[0].results.find(r => r.type === "cardio"),
+    { type: "cardio", completed: false, rejected: true });
+  assert.deepEqual(rejected.state.completedZones, initial.completedZones);
+  const reset = apply(start(rejected.state), "reset_measurement", data);
+  assert.deepEqual(reset.events.map(e => e.type), ["measurement_reset"]);
+  assert.deepEqual(reset.state.completedZones, initial.completedZones);
+  const success = apply(start(reset.state), "complete_measurement", data);
+  assert.deepEqual(success.events[0].results.find(r => r.type === "cardio"), { type: "cardio", completed: true });
+  for (const { state } of [rejected, reset, success]) {
+    for (const zone of ["derm", "fpg"]) {
+      assert.equal(readResult(state, zone).step_attempt_id, attempt);
+      assert.equal(readResult(state, zone).step_id, "camera");
+    }
+  }
+  const result = (revision) => readResult(success.state, "cardio", revision);
+  assert.equal(result(1).source, "simulated");
+  assert.equal(result(1).step_id, "ecg");
+  assert.match(result(1).step_attempt_id, /^[0-9a-f-]{36}$/);
+  assert.equal(result(2).step_attempt_id, result(1).step_attempt_id);
+  const retry = start(success.state);
+  assert.equal(retry.resultAttempts.cardio, undefined);
+  assert.equal(transitionScenario(retry, { intent: "complete_measurement", data: { measurement: "fpg" } }).events[0].status, "fail");
+  const completed = apply(retry, "complete_measurement", data);
+  assert.notEqual(readResult(completed.state, "cardio").step_attempt_id, result(1).step_attempt_id);
+  assert.equal(apply(initial, "complete_measurement", { measurement: "fpg", rejected: true }).events[0].status, "fail");
+});

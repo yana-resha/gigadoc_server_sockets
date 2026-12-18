@@ -1,7 +1,7 @@
 {
   "source": {
-    "catalog_version": "2026-10-28.3",
-    "catalog_sha256": "7cf5ccf2e1f30c1462430cf53be75037913c364cb6ee366b490a809bb40ee546",
+    "catalog_version": "2026-11-16.1",
+    "catalog_sha256": "9108d8e4b260f06180e5c316c2fd144ad6586fa95834b6c505efb9ed0f310caf",
     "rules": "internal/model/measurement_parameter_rules.go",
     "precision": "internal/service/measurementvalue/formatter.go",
     "values": "Synthetic examples; status and label evaluated before rounding; sex=male"
@@ -322,7 +322,7 @@
                   "from": 4,
                   "to": 6,
                   "status": "deviation",
-                  "label": "Небольшое напряжение"
+                  "label": "Легкое напряжение"
                 },
                 {
                   "from": 6,
@@ -354,9 +354,28 @@
               "type": "number",
               "value": "3200",
               "unit": "мс²",
-              "status": null,
-              "label": null,
-              "step_values": []
+              "status": "problem",
+              "label": "Перенапряжение",
+              "step_values": [
+                {
+                  "from": 0,
+                  "to": 330,
+                  "status": "problem",
+                  "label": "Снижение ресурсов"
+                },
+                {
+                  "from": 330,
+                  "to": 1740,
+                  "status": "normal",
+                  "label": "Норма"
+                },
+                {
+                  "from": 1740,
+                  "to": 5000,
+                  "status": "problem",
+                  "label": "Перенапряжение"
+                }
+              ]
             }
           ]
         }

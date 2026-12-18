@@ -185,7 +185,8 @@ stub возвращает `status: "fail"` и снимает имитацию о
 - `continue_with_profile`, `continue_without_profile` → `results_intro_ready`, затем можно раскрыть категорию
 - `select_measurement` с `data.measurement: fpg | cardio | derm | vision` → `measurement_selected` с той же зоной в measurement.
 - `start_measurement` → `measurement_started`
-- `complete_measurement` → `measurement_results_ready` и обновлённый `measurement_snapshot`
+- `complete_measurement` имитирует ответ прибора. Stub отправляет обновлённый `measurement_snapshot` и сводку `measurement_results_ready`. Для ЭКГ `data.measurement = "cardio"` и `data.rejected = true` дают отказ качества в сводке, без отдельного события. Новый выбор и старт ЭКГ позволяют повторить запись. Успех снимает отказ. Для отмены или таймаута используйте `reset_measurement`.
+- В результатах успешных попыток камеры и ЭКГ stub передаёт `source = "simulated"`, `step_id` и `step_attempt_id`. Для сверки шкал с каталогом Core в тестах можно указать путь к JSON через `MEASUREMENT_CATALOG_PATH`.
 - `reset_measurement` → `measurement_reset` с конкретной активной зоной в `measurement` (`fpg`, `cardio`, `derm`, `vision`) и обновлённый snapshot; сбрасывает выбор/сканирование, сохраняет полученные результаты. Без data.measurement мок использует активную зону
 - `finish_measurements` → `profile_questions_ready` перед первым просмотром результатов. После ответа или пропуска профиля открывается `results_intro_ready`; при повторном завершении замеров профиль не запрашивается снова.
 - `resume_measurements` → `measurements_resume_ready`

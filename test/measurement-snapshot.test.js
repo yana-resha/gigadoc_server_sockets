@@ -86,8 +86,9 @@ test("кожа сохраняет точечную ступень и подпи�
   const fatigue = byCode(received, "fpg").fatigue;
   assert.deepEqual([fatigue.value, fatigue.status, fatigue.label, fatigue.step_values], ["middle", "deviation", "Средний", []]);
   assert.deepEqual([byCode(received, "fpg").health_index.value, byCode(received, "fpg").health_index.status], ["8", "normal"]);
-  assert.equal(heart.tp.status, null);
-  assert.deepEqual(heart.tp.step_values, []);
+  assert.equal(pars.step_values[1].label, "Легкое напряжение");
+  assert.deepEqual([heart.tp.value, heart.tp.status, heart.tp.label], ["3200", "problem", "Перенапряжение"]);
+  assert.deepEqual(heart.tp.step_values.map(({ from, to }) => [from, to]), [[0, 330], [330, 1740], [1740, 5000]]);
 });
 
 test("зрение содержит оба глаза Амслера, актуальный контраст и текстовые цветовые ответы", () => {
@@ -103,7 +104,8 @@ test("зрение содержит оба глаза Амслера, актуа
   assert.deepEqual([vision.leftEyeAcuity.value, vision.leftEyeAcuity.status], ["0.9", "deviation"]);
 });
 
-const catalogPath = path.resolve(__dirname, "../../vsp-backend/config/measurement-parameters.json");
+const catalogPath = process.env.MEASUREMENT_CATALOG_PATH ??
+  path.resolve(__dirname, "../../vsp-stand/local-stack/ai-med-office-backend/config/measurement-parameters.json");
 test("fixture сверена с текущим каталогом backend: типы и все границы, статусы и подписи ступеней", { skip: !existsSync(catalogPath) }, () => {
   const bytes = readFileSync(catalogPath);
   const catalog = JSON.parse(bytes);
