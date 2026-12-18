@@ -1,4 +1,5 @@
 const http = require("http");
+const { installCameraChannel, closeCamera, handleCameraControl } = require("./lib/camera-channel");
 
 const express = require("express");
 const swaggerUi = require("swagger-ui-express");
@@ -50,6 +51,7 @@ const sendJson = (socket, message) => {
     client.frontendSessionActive = false;
     client.microphoneInput = null;
   }
+  if (["camera_start", "camera_state", "camera_access", "measurement_snapshot"].includes(message.type)) return true;
   console.log("➡️ ", message.type === "voice_audio_chunk" ? { type: message.type, input_id: message.input_id, playback_epoch: message.playback_epoch, turn_id: message.turn_id, bytes: Buffer.byteLength(message.data, "base64"), end: message.end }
     : message.type === "voice_reply_error" ? { type: message.type, input_id: message.input_id, playback_epoch: message.playback_epoch, turn_id: message.turn_id, error_code: message.error_code, has_answer_text: !!message.answer_text } : message);
 
@@ -101,6 +103,7 @@ const resetClientSession = (socket) => {
   if (!client) return false;
 
   clearTimers(client);
+  closeCamera(client);
   client.restartVersion += 1;
   client.pendingTurn = false;
   client.sessionId = null;
@@ -117,6 +120,7 @@ const startCycle = (socket, declineMeasurements = false) => {
 
   clearTimers(client);
   client.pendingTurn = false;
+  closeCamera(client);
   client.sessionId = createSessionId();
   client.scenario = createScenarioState(client.sessionId);
   client.snapshotRevision = 0;
@@ -172,6 +176,11 @@ const handleMockUserIntent = (socket, client, payload) => {
     return;
   }
 
+  const previousCamera = client.scenario?.camera;
+  const nextCamera = result.state?.camera;
+  if (previousCamera && (previousCamera.step_attempt_id !== nextCamera?.step_attempt_id || nextCamera.analyzing)) {
+    closeCamera(client, true);
+  }
   client.scenario = result.state;
   client.sessionId = result.state?.sessionId ?? null;
   const createdSession = Boolean(client.sessionId &&
@@ -183,11 +192,15 @@ const handleMockUserIntent = (socket, client, payload) => {
 
   const deliverResult = () => {
     if (unrestricted) {
+      if (!result.events.length) return;
       // Start/reset before fixture data and navigation, preserving wire order.
       sendEvents(socket, result.events.filter((event) => ["session_start", "session_end"].includes(event.type)));
       if (client.sessionId) {
         if (createdSession) client.snapshotRevision = 0;
         sendMeasurementSnapshot(socket, client);
+      }
+      for (const event of result.events) {
+        if (event.type === "camera_state") event.snapshot_revision = client.snapshotRevision;
       }
       sendEvents(socket, result.events.filter((event) => !["session_start", "session_end"].includes(event.type)));
     } else {
@@ -286,6 +299,7 @@ const handleMicrophoneActivation = (socket, client, payload) => {
   }
 
   clearTimers(client);
+  closeCamera(client);
   client.restartVersion += 1;
   client.pendingTurn = false;
   client.sessionId = createSessionId();
@@ -397,7 +411,8 @@ app.post("/reset", (_request, response) => {
 });
 
 const server = http.createServer(app);
-const webSocketServer = new WebSocketServer({ server, path: WEBSOCKET_PATH });
+const webSocketServer = new WebSocketServer({ noServer: true });
+installCameraChannel(server, webSocketServer, WEBSOCKET_PATH, clients);
 
 webSocketServer.on("connection", (socket) => {
   const client = {
@@ -417,6 +432,14 @@ webSocketServer.on("connection", (socket) => {
   clients.set(socket, client);
   sendVoiceState(socket, "waiting");
   console.log("✅ Frontend подключён и ожидает активации или mock-команды");
+
+  const sendCameraEvent = event => sendJson(socket, event);
+  const sendCameraSnapshot = () => sendMeasurementSnapshot(socket, client);
+  const endCapture = action => handleMockUserIntent(socket, client, {
+    intent: "camera",
+    unrestricted: true,
+    data: { action, step_attempt_id: client.scenario.camera.step_attempt_id },
+  });
 
   socket.on("message", (rawMessage, isBinary) => {
     if (isBinary) {
@@ -453,6 +476,7 @@ webSocketServer.on("connection", (socket) => {
       return;
     }
 
+    if (handleCameraControl(client, message, sendCameraEvent, sendCameraSnapshot, endCapture)) return;
     if (message?.type === "microphone_activate") {
       // Do not log locally recognized user text.
       handleMicrophoneActivation(socket, client, message.payload);
@@ -595,6 +619,7 @@ webSocketServer.on("connection", (socket) => {
 
   socket.on("close", () => {
     clearTimers(client);
+    closeCamera(client);
     clients.delete(socket);
   });
   socket.on("error", (error) => console.error("❌ WebSocket:", error));
